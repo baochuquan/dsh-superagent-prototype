@@ -96,3 +96,11 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
     body: { error: `Request exceeds ${128 * 1024} bytes` } })
   expect(saves).toEqual([])
 })
+
+it('declares the management route anonymous, so the local service script reaches it without a DSH session', () => {
+  let auth: unknown
+  const ctx = { webServer: { host: '127.0.0.1', port: 3082,
+    register: (route: { auth?: unknown }) => { auth = route.auth; return () => {} } } }
+  registerHttp(ctx as never, { ready: Promise.resolve() } as unknown as HttpHost)
+  expect(auth).toBe('anonymous')
+})

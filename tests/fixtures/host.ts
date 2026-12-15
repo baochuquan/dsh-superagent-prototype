@@ -86,49 +86,78 @@ export function jobRegistry(owner: (sessionId: string) => FakeAgent | undefined 
 }
 
 /**
- * DSH's subagents as the Executor uses them. `spawn` starts a child of a Session, an agent while it lives, which a drain of
- * the Session's descendants refuses from then on; `settle` ends one, whose end wakes its idle parent or steers a running one
- * before a wait for the parent's children returns. Releasing or interrupting a child settles it; a drain of descendants
- * injects their ends. The catalog lists every child a Session had.
+ * DSH's subagents as the Executor uses them. `spawn` starts a child of a Session, an agent while its Activation lives;
+ * `settle` ends one, whose end wakes its idle parent or steers a running one; `interrupt` stops its current work while
+ * keeping its Agent and Activation resident, as DSH 0.3 does. The catalog lists every child a Session had.
  */
 export function subagentRuntime(agents: Map<string, FakeAgent>) {
-  const children = new Map<string, { parent: string; live: boolean; settled: PromiseWithResolvers<void> }>()
-  const closed = new Set<string>()
+  type Child = { parent: string; live: boolean; settled: PromiseWithResolvers<void>; work: PromiseWithResolvers<void> }
+  const children = new Map<string, Child>()
+  const childrenOf = (root: string) => {
+    const out: { id: string; child: Child; depth: number }[] = []
+    const walk = (parent: string, depth: number) => {
+      for (const [id, child] of children) if (child.parent === parent) { out.push({ id, child, depth }); walk(id, depth + 1) }
+    }
+    walk(root, 1)
+    return out
+  }
+  const idle = (id: string) => {
+    const agent = agents.get(id) as { status?: string } | undefined
+    if (agent && agent.status !== 'idle') agent.status = 'idle'
+  }
   const settle = (id: string, wake = true) => {
     const child = children.get(id)
     if (!child?.live) return
     child.live = false
+    idle(id)
     agents.delete(id)
     const parent = agents.get(child.parent), ended = notice(`settled-${id}`, `Subagent ${id} settled`)
     if (!wake) parent?.inject(ended)
     else if (parent?.status === 'idle') parent.followup(ended)
     else parent?.steer(ended)
+    child.work.resolve()
     child.settled.resolve()
   }
   const service = {
-    waitForChildren: vi.fn(async (parent: { id: string }) => {
-      const live = [...children.values()].filter(child => child.parent === parent.id && child.live)
-      await Promise.all(live.map(child => child.settled.promise))
-      return live.length > 0
-    }),
-    listChildren: vi.fn(async (id: string) => [...children].filter(([, child]) => child.parent === id).map(([childId]) => ({ id: childId }))),
-    drainChildren: vi.fn(async (_parent: { id: string }, ids: readonly string[]) => { for (const id of ids) settle(id) }),
-    drainDescendants: vi.fn(async (parents: readonly { id: string }[]) => {
-      for (const parent of parents) {
-        closed.add(parent.id)
-        for (const [id, child] of children) if (child.parent === parent.id) settle(id, false)
+    waitForTreeWork: vi.fn(async (parent: { id: string }) => {
+      let observed = false
+      for (;;) {
+        const active = childrenOf(parent.id).filter(({ id, child }) => child.live && agents.get(id)?.status !== 'idle')
+        if (!active.length) return observed
+        observed = true
+        await Promise.all(active.map(({ child }) => child.work.promise))
       }
     }),
-    interrupt: vi.fn((id: string) => { settle(id) }),
+    listDescendants: vi.fn(async (root: string) => childrenOf(root).map(({ id, child, depth }) => ({
+      kind: 'child' as const, id, parentId: child.parent, depth, hasChildren: childrenOf(id).length > 0,
+      activity: agents.get(id)?.status === 'idle' ? 'inactive' as const : 'running' as const,
+    }))),
+    interrupt: vi.fn((id: string) => {
+      const child = children.get(id)
+      if (!child?.live) return
+      idle(id)
+      child.work.resolve()
+    }),
   }
   const spawn = (parent: string) => {
-    if (closed.has(parent)) throw new Error('DRAINING: the Session admits no new subagents')
     const id = `child-${children.size + 1}`
-    children.set(id, { parent, live: true, settled: Promise.withResolvers<void>() })
-    agents.set(id, { id, status: 'running', session: { header: { parentSession: parent } } } as never)
+    children.set(id, { parent, live: true, settled: Promise.withResolvers<void>(), work: Promise.withResolvers<void>() })
+    const deferred: (() => void)[] = []
+    let status = 'running'
+    const agent = {
+      id,
+      get status() { return status },
+      set status(next: string) { status = next; if (next === 'idle') for (const wake of deferred.splice(0)) wake() },
+      whenIdle: () => status === 'idle' ? Promise.resolve() : new Promise<void>(resolve => { deferred.push(resolve) }),
+      session: { header: { origin: 'subagent', parentSession: parent }, snapshotEvents: () => [], requestHeader: () => undefined, append: () => {} },
+      inbox: { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[] },
+      cancel: vi.fn(),
+    }
+    agents.set(id, agent as never)
     return id
   }
-  return { service, settle, spawn, live: (id: string) => !!children.get(id)?.live }
+  return { service, settle, spawn, live: (id: string) => !!children.get(id)?.live,
+    running: (id: string) => agents.get(id)?.status !== 'idle' }
 }
 
 /** @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored. */
@@ -224,7 +253,8 @@ export async function startRuntime(seed?: (store: Store) => void) {
           ctx.emit('agent/status', { agent, status: 'idle' } as never)
         })
       })
-      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), inject: vi.fn(), session, cancel,
+      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), inject: vi.fn(),
+        model: { current: () => undefined, select: vi.fn() }, session, cancel,
         get status() { return status }, set status(next: string) { status = next; if (next === 'idle') for (const wake of idle.splice(0)) wake() },
         // Once its turn ended, as DSH's does.
         whenIdle: () => status === 'idle' ? Promise.resolve() : new Promise<void>(resolve => { idle.push(resolve) }) } as never)
@@ -239,6 +269,8 @@ export async function startRuntime(seed?: (store: Store) => void) {
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
   const services = { agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
+    sessionQuery: { readSession: vi.fn(async () => ({ events: [] })) },
+    modelController: { catalog: vi.fn(async () => ({ default: { provider: 'host', model: 'default' }, groups: [], failures: [] })) },
     sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer,
     jobs: jobs.service, subagents: subagents.service }
   const ctx = new Context()
@@ -294,6 +326,7 @@ export async function startRuntime(seed?: (store: Store) => void) {
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
   return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
+    services,
     jobs, subagents, step, claim }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>

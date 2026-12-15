@@ -92,7 +92,7 @@ it('renders the Deployment page with the derived accounts in the Plugin Manager,
   expect(text()).toContain(zh.hostNotRunning)
 })
 
-it('tells a dsh-superagent that is starting from a browser that cannot write on the Deployment page', async () => {
+it('tells a read-only Deployment form from a writable one', async () => {
   const { form: shared, publish } = fakeForm()
   server.form = shared
   at({ page: 'settings', query: { group: 'deployment' } })
@@ -105,7 +105,7 @@ it('tells a dsh-superagent that is starting from a browser that cannot write on 
   expect(limit().disabled).toBe(true)
   await act(async () => { publish({ status: 'ready' }) })
   expect(limit().disabled).toBe(false)
-  await act(async () => { publish({ mode: 'memory', status: 'unavailable', writable: false }) })
+  await act(async () => { publish({ status: 'ready', writable: false }) })
   expect(text()).toContain(zh.deploymentReadOnly)
 })
 
